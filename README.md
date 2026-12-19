@@ -8,7 +8,7 @@ reads the `data.win` from your own installation, and a small virtual machine on 
 runs the game's original compiled scripts from that file. The game behaves the way the
 original does because it *is* the original logic.
 
-> Personal project. To use it you need a legitimately owned copy of the game. Never
+> To use it you need a legitimately owned copy of the game. Never
 > commit or share the converted data (`out/`, `.gitignore` already excludes it).
 
 ## Status
