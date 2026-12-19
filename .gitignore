@@ -1,0 +1,13 @@
+# converted game data and anything derived from data.win: never committed
+out/
+screenshots/
+emu/
+nds_emu/
+build/
+*/build/
+*.nds
+*.elf
+*.png
+*.ppm
+*.bin
+__pycache__/
