@@ -80,7 +80,8 @@ The game draws a 640×480 view. On the DS each frame is drawn by the 3D engine, 
 captured into VRAM and shown on the second screen while the next picture is drawn. That
 puts two different 256×192 pictures on screen at 30 fps. Where the split falls during
 battles comes from the game's own layout data: everything below the dialogue/bullet box
-goes on the touch screen.
+goes on the touch screen. That part is shown slightly squeezed (288 pixels into 256) so the
+whole box and the FIGHT/ACT/ITEM/MERCY row fit; the top screen stays at 1:1.
 
 ## Building
 

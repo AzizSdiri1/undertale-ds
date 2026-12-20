@@ -419,8 +419,13 @@ void gpu_init(void) {
 }
 
 /* send the recorded frame; yoff = render-space row that becomes screen row 0 */
-void gpu_submit(int xoff, int yoff, int which) {
+void gpu_submit(int xoff, int yoff, int which) { gpu_submit_w(xoff, yoff, which, 256); }
+/* the same, showing `width` render-space pixels across the 256-pixel screen (scaled by the 3D engine) */
+void gpu_submit_w(int xoff, int yoff, int which, int width) {
     int xo = xoff * 4, yo = yoff * 4, id = 1;
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrthof32(0, width * 4, 192 * 4, 0, -(1 << 12), 1 << 12);
     GFX_CLEAR_COLOR = clear_col | (31 << 16) | (63 << 24);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();

@@ -67,6 +67,7 @@ void map_delete(int m, Value k);
 int map_exists(int m);
 int map_create_textmap(void);
 void gpu_init(void); void gpu_submit(int xoff, int yoff, int which); void gpu_window(int *cx, int *cy);
+void gpu_submit_w(int xoff, int yoff, int which, int width);   /* width render-space pixels across the screen */
 int gpu_has_bottom(void);
 struct Inst;
 int dcache_replay(struct Inst *i, uint32_t sig); void dcache_store(struct Inst *i, uint32_t sig, int mark, uint32_t cost);
@@ -229,6 +230,10 @@ extern DrawState D;
 extern int layout, split_px, render_h;
 void compose_screens(uint16_t *top, uint16_t *bot);  /* 256x192 each */
 int touch_to_world(int tx, int ty, double *wx, double *wy);
+/* DS battles: the bottom screen shows render-space columns [BATTLE_BOX_X, +BATTLE_BOX_W), the box and
+   the FIGHT/ACT/ITEM/MERCY row (x 32..608 of the 640-wide view), squeezed into 256 pixels */
+#define BATTLE_BOX_X 16
+#define BATTLE_BOX_W 288
 void draw_clear(int color);
 void draw_image(const TPage *t, double x, double y, double xs, double ys, double rot, int color, double alpha,
                 int left, int top, int w, int h);  /* sprite-local origin already subtracted by caller */

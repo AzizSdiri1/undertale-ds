@@ -182,7 +182,8 @@ void plat_present(void) {
            bottom LCD, which stays correct however long the next frame's logic takes.
            step 1: render the bottom half on the bottom LCD and capture it into C;
                    the top LCD (sub engine) shows the top half captured into D last frame */
-        gpu_submit(bx, by, wb);
+        /* battle: the whole box and button row on the bottom screen, slightly squeezed */
+        if (menu) gpu_submit(bx, by, wb); else gpu_submit_w(BATTLE_BOX_X, by, wb, BATTLE_BOX_W);
         swiWaitForVBlank();
         while (REG_DISPCAPCNT & DCAP_ENABLE);
         lcdMainOnBottom();

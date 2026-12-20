@@ -381,7 +381,11 @@ void compose_screens(uint16_t *top, uint16_t *bot) {
 /* bottom-screen touch -> world coordinates of the battle room (layout 1 only) */
 int touch_to_world(int tx, int ty, double *wx, double *wy) {
     if (layout != 1) return 0;
+#ifdef NDS
+    *wx = (BATTLE_BOX_X + tx * BATTLE_BOX_W / 256.0) / D.scale + D.ox;   /* see gpu_submit_w in nds.c */
+#else
     *wx = tx / D.scale + D.ox;
+#endif
     *wy = (ty + split_px + 0.5) / D.scale + D.oy;
     return 1;
 }
