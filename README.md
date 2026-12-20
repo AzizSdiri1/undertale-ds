@@ -41,7 +41,10 @@ slowdown, and the camera crop occasionally framing a scene oddly.
 ```
 data.win ──tools/convert.py──▶ out/ut/*  (copy to SD: /undertale/data)
                                    │
-                     DS ROM (src/*.c) loads it and interprets the bytecode
+                                   ├──tools/aot.py──▶ build/aot_ds/*.c  (hot game scripts as C)
+                                   │
+                     DS ROM (src/*.c + build/aot_ds) loads the data, runs the compiled
+                     scripts natively and interprets the rest of the bytecode
 ```
 
 * **`tools/`** (Python)
@@ -49,9 +52,15 @@ data.win ──tools/convert.py──▶ out/ut/*  (copy to SD: /undertale/data)
   * `gmcode.py`: bytecode disassembler, also handy for debugging scripts.
   * `convert.py`: turns sprites, backgrounds, fonts, rooms, objects, code and audio into compact
     files the DS can load or stream from SD.
+  * `aot.py`: ahead-of-time compiler from the converted bytecode to C. Each code entry becomes
+    a C function that behaves exactly like the interpreter running it (same rounding, string and
+    reference-count rules), with the VM stack turned into C variables and numbers kept as plain
+    doubles where the compiler can prove they are numbers. `--profile`/`--budget` pick the
+    entries worth the RAM on the DS.
 * **`src/`** (C, shared by the DS and PC builds)
   * `vm.c`: stack-based interpreter for GML bytecode, with precomputed variable slots
-    and hot paths placed in ITCM on the DS.
+    and hot paths placed in ITCM on the DS. Hands code entries over to the compiled versions
+    when a matching `build/aot*` table is linked in (`aot.h` is the support code they use).
   * `value.c`, `data.c`: values, strings and arrays (reference counted), and the loader for the converted data.
   * `world.c`: instances, events, alarms, collisions, paths, rooms, views, and the
     split-screen battle layout.
@@ -89,14 +98,32 @@ goes on the touch screen.
 python3 tools/convert.py ~/path/to/Undertale out/ut
 ```
 
-### 2. Build the DS ROM
+### 2. Compile the game's hot scripts to C (optional, much faster)
+
+The DS only has room for part of the game as native code, so first measure which scripts
+run the most with the PC test build, then compile those:
+
+```sh
+make -f Makefile.host AOT=none          # interpreter-only PC build
+for r in dodge2 dummy froggit menu; do
+  UT_SELFPROF=build/selfprof.txt ./build/ut_host out/ut -headless -frames 7000 -input tests/route_$r.txt
+done
+python3 tools/aot.py out/ut build/aot_ds --profile build/selfprof.txt --budget 90000 --chunk 40
+```
+
+`--budget` is in bytes of bytecode (about 4 bytes of Thumb code each); 90000 covers 99.3% of
+what the test routes run in about 380 KB. Everything else is interpreted as before. The
+generated code comes from your copy of the game: it stays in `build/` and must not be shared.
+Without `build/aot_ds` the ROM simply interprets everything.
+
+### 3. Build the DS ROM
 
 ```sh
 docker run --rm -u $(id -u):$(id -g) -v $PWD:/p -w /p/nds devkitpro/devkitarm make
 # result: nds/nds.nds
 ```
 
-### 3. Put it on the SD card
+### 4. Put it on the SD card
 
 ```
 /UNDERTALE.nds            ← nds/nds.nds
@@ -113,7 +140,14 @@ make -f Makefile.host
 ./build/ut_host out/ut -ctl                 # drive it from stdin: "f N BUTTONS", "shot FILE", "dump", "prof N B"
 ```
 
-`tests/mkin.py` writes input routes: `mkin.py START "[(BTN,count,hold,gap),...]"`.
+`tests/mkin.py` writes input routes: `mkin.py START "[(BTN,count,hold,gap),...]"`;
+`tests/mkbattle.py` writes `route_dummy.txt` and `route_froggit.txt`, which start a battle
+directly (a route line whose buttons have bit 31 set starts battle group `b & 0xFFF` through
+object `(b >> 12) & 0x7FFFF`).
+
+To compare compiled and interpreted runs of the full game, `python3 tools/aot.py out/ut build/aot`
+compiles every entry; `make -f Makefile.host` links it, and `UT_NOAOT=1` switches it off at run
+time. Screenshots (`-shots N -shotdir DIR`) and logs of both runs should be identical.
 
 ## Performance notes
 
@@ -125,6 +159,12 @@ scripts were written for a PC. Things that made the biggest difference:
 * skipping trigonometry for the common zero-angle and straight-direction cases
 * re-using the previous frame's polygons for text boxes whose state has not changed
 * keeping the interpreter's hottest functions in ITCM
+* compiling the hottest scripts to native code (one, the text writer's Draw event, runs over half
+  of all bytecode instructions)
+* computing unrotated sprite and glyph quads from two corners instead of four
+* reading big pictures tile by tile instead of caching them whole (a room background could need
+  half a megabyte), small caches, and emptying them and retrying when an allocation fails
+* not building the Japanese text table the game creates at start-up but never reads in English
 
 Hold **Select** in game for an overlay showing logic, draw, audio and GPU time per frame, fps,
 texture uploads and free VRAM.

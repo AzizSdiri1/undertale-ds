@@ -1,26 +1,41 @@
 #include "rt.h"
+#include "aot.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <stdarg.h>
 #include <setjmp.h>
 
+/* code compiled ahead of time (tools/aot.py writes them to build/aot).  The symbols are weak so the
+   runtime still links, and simply interprets everything, when no generated code is present. */
+extern const AotFn aot_table[] __attribute__((weak));
+extern const int aot_count __attribute__((weak));
+extern const uint32_t aot_sig __attribute__((weak));
+static const AotFn *aot;     /* aot[code] or 0: set by vm_init when the table matches code.bin */
+int aot_loaded;
+
 Frame *cur_frame;
 uint32_t vm_icount;
 uint32_t *vm_codeprof, *vm_fnprof;   /* host only: instructions per code entry (UT_CODEPROF) */
+uint32_t *vm_selfprof;               /* host only: instructions per code entry, callees excluded (UT_SELFPROF) */
+#ifndef NDS
+static uint32_t vm_child;            /* instructions run by callees of the current code */
+#endif
 Value *globals;
 static int *bvar_of;        /* name id -> builtin var id or -1 */
 static BuiltinFn *fn_of;    /* name id -> builtin function */
 static int name_argument;   /* name id of "argument" */
 static int16_t *arg_of;     /* name id -> -1 normal var, k for argumentK, 1000 for argument[], 2000 for argument_count */
-static int name_textdata = -1, code_textdata = -1;
+static int name_textdata = -1, code_textdata = -1, name_textdata_ja = -1, code_textdata_ja = -1;
 
 #define STACK_MAX 4096
 static Value stk[STACK_MAX];
 static int sp;
 
 jmp_buf *vm_jmp;
-static int depth;
+int vm_depth;
+#define depth vm_depth
+BuiltinFn *vm_fn_of;
 
 void vm_error(const char *fmt, ...) {
     char b[512];
@@ -49,9 +64,31 @@ void vm_init(void) {
         fn_of[i] = builtin_lookup(names[i]);
         if (!strcmp(names[i], "argument")) name_argument = i;
         if (!strcmp(names[i], "text_data_en")) name_textdata = i;
+        if (!strcmp(names[i], "text_data_ja")) name_textdata_ja = i;
     }
     for (int i = 0; i < n_codes; i++)
         if (codes[i].len > 100000 && !strcmp(cstr_of(vcstr(codes[i].name)), "gml_Script_textdata_en")) code_textdata = i;
+        else if (codes[i].len > 100000 && !strcmp(cstr_of(vcstr(codes[i].name)), "gml_Script_textdata_ja")) code_textdata_ja = i;
+    vm_fn_of = fn_of;
+    if (&aot_count && aot_table) {
+        uint32_t sig = aot_code_sig(codes, n_codes);
+        if (aot_count == n_codes && aot_sig == sig && !getenv("UT_NOAOT")) {
+            aot = aot_table;
+            for (int i = 0; i < n_codes; i++) aot_loaded += aot[i] != 0;
+            dbg("native code: %d of %d code entries", aot_loaded, n_codes);
+        } else dbg("native code was built for a different code.bin (%d/%d entries, sig %08x/%08x): interpreting",
+                   aot_count, n_codes, (unsigned)aot_sig, (unsigned)sig);
+    }
+}
+
+/* fingerprint of code.bin's table, shared with tools/aot.py: FNV-1a over (offset, length) */
+uint32_t aot_code_sig(const CodeEnt *c, int n) {
+    uint32_t h = 0x811C9DC5u;
+    for (int i = 0; i < n; i++) {
+        uint32_t w[2] = { (uint32_t)c[i].off, (uint32_t)c[i].len };
+        for (int k = 0; k < 8; k++) h = (h ^ ((const uint8_t *)w)[k]) * 0x01000193u;
+    }
+    return h;
 }
 
 const char *vm_fn_name(int id) { return id >= 0 && id < n_names ? names[id] : "?"; }
@@ -250,6 +287,9 @@ static Value call_fn(uint32_t ref, int argc, Frame *f) {
 #endif
             r = fn(f->self, f->other, args, argc);
             prof[PF_NATIVE] += plat_ticks() - t0;
+#ifdef AUTOPLAY
+            vm_fnprof_add(ref, plat_ticks() - t0);
+#endif
             cur_frame = save;
         }
     }
@@ -272,6 +312,38 @@ static Inst **target_list(Value t, Frame *f, int *n) {
     return l;
 }
 
+/* entry points for native code (aot.h): the interpreter's own semantics, for the uncommon cases */
+Value vm_get_var(int target, int name, int idx, Frame *f) { return get_var(target, name, idx, f); }
+void vm_set_var(int target, int name, int idx, Value v, Frame *f) { set_var(target, name, idx, v, f); vunref(v); }
+void vm_set_one(Value *s, int idx, Value v) { set_one(s, idx, v); vunref(v); }
+Value vm_binop(int op, Value a, Value b) { Value r = binop(op, a, b); vunref(a); vunref(b); return r; }
+Inst **vm_target_list(Value t, Frame *f, int *n) { Inst **l = target_list(t, f, n); vunref(t); return l; }
+#ifdef AUTOPLAY
+/* DS test builds: time per function (scripts include their callees), logged by vm_fnprof_dump */
+static uint32_t *fnprof_t;
+void vm_fnprof_add(int ref, uint32_t ticks) {
+    if (!fnprof_t) fnprof_t = calloc(n_names, 4);
+    if (fnprof_t && ref >= 0 && ref < n_names) fnprof_t[ref] += ticks;
+}
+void vm_fnprof_dump(int frames) {
+    if (!fnprof_t) return;
+    for (int k = 0; k < 8; k++) {
+        int best = -1;
+        for (int i = 0; i < n_names; i++) if (fnprof_t[i] && (best < 0 || fnprof_t[i] > fnprof_t[best])) best = i;
+        if (best < 0) break;
+        uint32_t c = (uint32_t)((uint64_t)fnprof_t[best] * 100 / 33514 / frames);
+        dbg("  %3lu.%02lu ms/frame %s", (unsigned long)(c / 100), (unsigned long)(c % 100), names[best]);
+        fnprof_t[best] = 0;
+    }
+    memset(fnprof_t, 0, n_names * 4);
+}
+#endif
+Value vm_unimpl(int ref) {
+    static uint8_t warned[4096];
+    if (ref < 4096 && !warned[ref]) { warned[ref] = 1; dbg("unimplemented function %s", names[ref]); }
+    return vreal(0);
+}
+
 HOT Value vm_run(int code, Inst *self, Inst *other, Value *args, int argc, int ev_type, int ev_sub, int ev_obj) {
     if (code == code_textdata && name_textdata >= 0 && !getenv("UT_NOTEXTMAP")) {
         /* textdata_en only does: global.text_data_en = ds_map_create(); ds_map_add(...) x16455 with constants.
@@ -279,6 +351,14 @@ HOT Value vm_run(int code, Inst *self, Inst *other, Value *args, int argc, int e
         int m = map_create_textmap();
         if (m >= 0) { vunref(globals[name_textdata]); globals[name_textdata] = vreal(m); return vreal(0); }
     }
+    if (code == code_textdata_ja && name_textdata_ja >= 0 && !getenv("UT_JATEXT")) {
+        /* obj_time's Create runs textdata_ja too, whatever the language: 16455 Japanese pairs, over
+           130 KB of heap on the DS.  They are only read when global.language is "ja", which comes from
+           os_get_language() (always "en" here), so the table is left empty. */
+        vunref(globals[name_textdata_ja]); globals[name_textdata_ja] = vreal(map_create());
+        return vreal(0);
+    }
+    if (aot && aot[code]) return aot[code](self, other, args, argc, ev_type, ev_sub, ev_obj);
     if (++depth > 120) vm_error("recursion too deep");
     Frame fr = { self, other, args, argc, {0, 0, 0}, ev_type, ev_sub, ev_obj };
     Frame *save = cur_frame;
@@ -291,7 +371,8 @@ HOT Value vm_run(int code, Inst *self, Inst *other, Value *args, int argc, int e
     Value ret = vreal(0);
 
 #ifndef NDS
-    uint32_t ic0 = vm_icount;
+    uint32_t ic0 = vm_icount, child0 = vm_child;
+    vm_child = 0;
 #endif
     while (pc < n) {
         vm_icount++;
@@ -436,6 +517,8 @@ HOT Value vm_run(int code, Inst *self, Inst *other, Value *args, int argc, int e
     }
 #ifndef NDS
     if (vm_codeprof) vm_codeprof[code] += vm_icount - ic0;
+    if (vm_selfprof) vm_selfprof[code] += vm_icount - ic0 - vm_child;
+    vm_child = child0 + (vm_icount - ic0);
 #endif
     while (ne > 0) { free(env[--ne].list); env_top--; }
     if (sp > base) { /* ret value already popped */ }

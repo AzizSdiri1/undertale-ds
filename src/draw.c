@@ -333,8 +333,9 @@ void draw_text_(double x, double y, const char *s, double xs, double ys, double 
             int c = utf8(&p);
             const Glyph *g = glyph(f, c);
             if (!g) continue;
-            double gx = (lx + g->off) * xs, gy = ly * ys;
-            double wx = x + ca * gx + sa * gy, wy = y - sa * gx + ca * gy;
+            double gx = (lx + g->off) * xs, gy = ly * ys, wx, wy;
+            if (ang == 0) { wx = x + gx; wy = y + gy; }
+            else { wx = x + ca * gx + sa * gy; wy = y - sa * gx + ca * gy; }
             quad(&f->t, g->x, g->y, g->w, g->h, 0, 0, wx, wy, xs, ys, ang, col, alpha);
             lx += g->shift;
         }

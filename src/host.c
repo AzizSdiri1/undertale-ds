@@ -73,6 +73,17 @@ uint32_t plat_buttons(void) {
                 else dbg("var %s = type %d", names[v->key], v->v.t);
             }
         }
+        else if (!strncmp(line, "gset ", 5)) {   /* "gset NAME VALUE": set a global (e.g. battlegroup) */
+            char nm[64]; double v;
+            if (sscanf(line + 5, "%63s %lf", nm, &v) == 2)
+                for (int k = 0; k < n_names; k++) if (!strcmp(names[k], nm)) { vunref(globals[k]); globals[k] = vreal(v); }
+        }
+        else if (!strncmp(line, "create ", 7)) {  /* "create OBJECT": instance_create(0, 0, OBJECT), by name or index */
+            char nm[64]; sscanf(line + 7, "%63s", nm);
+            int o = (nm[0] >= '0' && nm[0] <= '9') ? atoi(nm) : asset_find(nm);
+            Inst *it = o >= 0 ? inst_create(0, 0, o, 0, 1) : 0;
+            dbg("create %s -> %d", nm, it ? it->id : -1);
+        }
         else if (!strncmp(line, "glob ", 5)) {
             char nm[64]; sscanf(line + 5, "%63s", nm);
             for (int k = 0; k < n_names; k++) if (!strcmp(names[k], nm)) {
@@ -258,6 +269,7 @@ int main(int argc, char **argv) {
     data_init(dir);
     snd_init();
     world_init();
+    if (getenv("UT_SELFPROF")) { extern uint32_t *vm_selfprof; vm_selfprof = calloc(n_codes, 4); }
     while (!plat_quit() && !W.game_end) {
         input_update(plat_buttons());
         world_frame();
@@ -265,6 +277,12 @@ int main(int argc, char **argv) {
         plat_present();
     }
     dbg("exit at room %s", cstr_of(vcstr(room_hdr(W.room)->name)));
+    {   /* UT_SELFPROF=file : append "instructions name" for every code entry that ran (tools/aot.py --profile) */
+        extern uint32_t *vm_selfprof; const char *p = getenv("UT_SELFPROF");
+        FILE *f = p && vm_selfprof ? fopen(p, "a") : 0;
+        for (int c = 0; f && c < n_codes; c++) if (vm_selfprof[c]) fprintf(f, "%u %s\n", vm_selfprof[c], cstr_of(vcstr(codes[c].name)));
+        if (f) fclose(f);
+    }
     return 0;
 }
 

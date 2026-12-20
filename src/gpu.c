@@ -100,18 +100,17 @@ static void vram_copy32(volatile uint32_t *dst, const uint32_t *src, uint32_t by
 }
 
 static int tex_upload(TexEnt *e, const TPage *tp) {
-    const uint16_t *px = gfx_get(tp);
+    int w = e->w, h = e->h, tw = 8, th = 8, ts = 0, hs = 0, stride;
+    const uint16_t *px = gfx_rect(tp, e->l - tp->tx, e->t - tp->ty, w, h, &stride);
     if (!px) return 0;
-    int w = e->w, h = e->h, tw = 8, th = 8, ts = 0, hs = 0;
     while (tw < w) { tw <<= 1; ts++; }
     while (th < h) { th <<= 1; hs++; }
-    int u0 = e->l - tp->tx, v0 = e->t - tp->ty;
     /* count colours */
     static uint16_t pal[256];
     int np = 1, direct = 0;
     pal[0] = 0;
     for (int y = 0; y < h && !direct; y++) {
-        const uint16_t *row = px + (v0 + y) * tp->w + u0;
+        const uint16_t *row = px + y * stride;
         for (int x = 0; x < w; x++) {
             uint16_t c = row[x];
             if (!(c & 0x8000)) continue;
@@ -128,7 +127,7 @@ static int tex_upload(TexEnt *e, const TPage *tp) {
     if (!buf) { for (int i = 1; i < np; i++) cmap[pal[i]] = 0; return 0; }
     uint8_t *b8 = (uint8_t *)buf; uint16_t *b16 = (uint16_t *)buf;
     for (int y = 0; y < h; y++) {
-        const uint16_t *row = px + (v0 + y) * tp->w + u0;
+        const uint16_t *row = px + y * stride;
         for (int x = 0; x < w; x++) {
             uint16_t c = row[x];
             if (!(c & 0x8000)) continue;
@@ -213,7 +212,14 @@ static inline double SXg(double x) { return (x - D.ox) * KS(); }
 static inline double SYg(double y) { return (y - D.oy) * KS(); }
 static inline uint16_t rgb15(int c) { return ((c & 0xFF) >> 3) | (((c >> 8) & 0xFF) >> 3) << 5 | (((c >> 16) & 0xFF) >> 3) << 10; }
 static inline int a5(double alpha) { int a = (int)(alpha * 31 + 0.5); return a > 31 ? 31 : a < 0 ? 0 : a; }
-static inline int16_t cl16(double v) { v *= 4; return v > 32000 ? 32000 : v < -32000 ? -32000 : (int16_t)floor(v + 0.5); }
+static inline int16_t cl16(double v) {
+    /* round(v * 4) without libm's floor(): doubles are emulated in software on the DS */
+    v = v * 4 + 0.5;
+    if (v >= 32000) return 32000;
+    if (v <= -32000) return -32000;
+    int i = (int)v;
+    return (int16_t)(v < i ? i - 1 : i);
+}
 
 /* reject polygons that are entirely outside the area any screen can show */
 static int visible(const double *xs, const double *ys, int n) {
@@ -248,8 +254,37 @@ void gpu_quad(const TPage *tp, int l, int t, int w, int h, double ox, double oy,
 /* one piece: box region [l,l+w)x[t,t+h) lies inside texture chunk (cu,cv) of the page item */
 static void piece(const TPage *tp, int cu, int cv, int CH, int l, int t, int w, int h, double ox, double oy,
                   double x, double y, double xs, double ys, double ca, double sa, int color, int a) {
-    double S = KS(), sx = SXg(x), sy = SYg(y);
-    double lx[4] = { -ox, w - ox, w - ox, -ox }, ly[4] = { -oy, -oy, h - oy, h - oy }, X[4], Y[4];
+    double S = KS(), sx = SXg(x), sy = SYg(y), X[4], Y[4];
+    int u0 = cu * CH, v0 = cv * CH;   /* chunk origin in page-item pixels */
+    int cw = tp->w - u0 < CH ? tp->w - u0 : CH, chh = tp->h - v0 < CH ? tp->h - v0 : CH;
+    if (sa == 0 && ca == 1) {
+        /* not rotated (nearly every sprite and glyph): the box has two x and two y values, so the
+           tests and the vertex rounding below need half the (software-emulated) double maths */
+        double ka = S * xs, kb = S * ys;
+        double x0 = sx - ka * ox, y0 = sy - kb * oy, x1 = x0 + ka * w, y1 = y0 + kb * h;
+        double mnx = x0, mxx = x1, mny = y0, mxy = y1;
+        if (x1 < x0) { mnx = x1; mxx = x0; }
+        if (y1 < y0) { mny = y1; mxy = y0; }
+        if (mxx <= 0 || mnx >= 320 || mxy <= 0 || mny >= (layout == 0 ? 240 : render_h)) return;
+        if (gpu_text && !gpu_bottom) {
+            if (mnx < tb_x0) tb_x0 = mnx; if (mxx > tb_x1) tb_x1 = mxx;
+            if (mny < tb_y0) tb_y0 = mny; if (mxy > tb_y1) tb_y1 = mxy;
+        }
+        int ti = tex_get(tp, tp->tx + u0, tp->ty + v0, cw, chh);
+        if (ti < 0 || ncmd >= CMD_MAX || !a) return;
+        Cmd *c = &cmds[ncmd++];
+        int16_t X0 = cl16(x0), X1 = cl16(x1), Y0 = cl16(y0), Y1 = cl16(y1);
+        c->x[0] = c->x[3] = X0; c->x[1] = c->x[2] = X1;
+        c->y[0] = c->y[1] = Y0; c->y[2] = c->y[3] = Y1;
+        c->nv = 4; c->col = rgb15(color); c->a = a; c->scr = gpu_bottom;
+        if (gpu_bottom) {
+            if (mnx < bb_x0) bb_x0 = mnx; if (mxx > bb_x1) bb_x1 = mxx;
+            if (mny < bb_y0) bb_y0 = mny; if (mxy > bb_y1) bb_y1 = mxy;
+        }
+        c->tex = ti; c->tu = l - tp->tx - u0; c->tv = t - tp->ty - v0; c->tw = w; c->th = h;
+        return;
+    }
+    double lx[4] = { -ox, w - ox, w - ox, -ox }, ly[4] = { -oy, -oy, h - oy, h - oy };
     for (int k = 0; k < 4; k++) {
         double px = lx[k] * xs, py = ly[k] * ys;
         X[k] = sx + S * (ca * px + sa * py);
@@ -260,8 +295,6 @@ static void piece(const TPage *tp, int cu, int cv, int CH, int l, int t, int w, 
         if (X[k] < tb_x0) tb_x0 = X[k]; if (X[k] > tb_x1) tb_x1 = X[k];
         if (Y[k] < tb_y0) tb_y0 = Y[k]; if (Y[k] > tb_y1) tb_y1 = Y[k];
     }
-    int u0 = cu * CH, v0 = cv * CH;   /* chunk origin in page-item pixels */
-    int cw = tp->w - u0 < CH ? tp->w - u0 : CH, chh = tp->h - v0 < CH ? tp->h - v0 : CH;
     int ti = tex_get(tp, tp->tx + u0, tp->ty + v0, cw, chh);
     if (ti < 0) return;
     Cmd *c = push(X, Y, 4, color, a);

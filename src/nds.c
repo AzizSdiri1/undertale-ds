@@ -9,8 +9,11 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <malloc.h>
 
 #define ROOT "/undertale"
+static uint32_t sfx_bytes;   /* sound effects held in RAM (see audio below) */
+void *__real_malloc(size_t n);   /* malloc without the low-memory retry (see __wrap_malloc) */
 static int bgsub3;
 static volatile uint32_t vblanks;
 static void on_vblank(void) { vblanks++; }
@@ -23,13 +26,20 @@ void dbg(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     if (console_on) { iprintf("%s\n", b); return; }
     snprintf(dlog[dlog_n++ % 12], 64, "%s", b);
+#ifdef AUTOPLAY
+    {   /* test build: keep every message in /undertale/save/log.txt */
+        static int n;
+        FILE *f = n++ < 2000 ? fopen(ROOT "/save/log.txt", n == 1 ? "w" : "a") : 0;
+        if (f) { fprintf(f, "%s\n", b); fclose(f); }
+    }
+#endif
 }
 void plat_fatal(const char *msg) {
     if (!console_on) {
         consoleDemoInit(); console_on = 1;
         /* largest free block, to diagnose memory problems */
         int lo = 0, hi = 4 << 20;
-        while (lo < hi) { int mid = (lo + hi + 1) / 2; void *p = malloc(mid); if (p) { free(p); lo = mid; } else hi = mid - 1; }
+        while (lo < hi) { int mid = (lo + hi + 1) / 2; void *volatile p = __real_malloc(mid); if (p) { free(p); lo = mid; } else hi = mid - 1; }
         iprintf("UNDERTALE DS stopped:\n%s\nlargest free block: %d KB\nroom %d\n\nlast messages:\n", msg, lo / 1024, W.room);
         for (int i = dlog_n > 12 ? dlog_n - 12 : 0; i < dlog_n; i++) iprintf("%.31s\n", dlog[i % 12]);
     }
@@ -77,7 +87,11 @@ int plat_quit(void) { return 0; }
 
 #ifdef AUTOPLAY
 /* test build: replay the scripted route (same file the Linux host uses), frame by frame */
+#ifdef AUTOPLAY_ROUTE
+#include "test_route.h"   /* -DAUTOPLAY_ROUTE -I<folder holding the generated route> */
+#else
 #include "autoplay_route.h"
+#endif
 uint32_t plat_buttons(void) {
     static uint32_t frame, idx, state;
     scanKeys();
@@ -192,6 +206,39 @@ void plat_present(void) {
     gpu_end_frame();
     prof[PF_COMPOSE] += plat_ticks() - t;
     for (int i = 0; i < PF_N; i++) { pf_last[i] = prof[i]; prof[i] = 0; }
+#ifdef AUTOPLAY
+    {   /* test build: every 30 game frames append the average times (0.1 ms) to /undertale/save/perf.txt */
+        static uint32_t sum[PF_N], worst, n, frame;
+        uint32_t ld = pf_last[PF_LOGIC] + pf_last[PF_DRAW];
+        for (int i = 0; i < PF_N; i++) sum[i] += pf_last[i];
+        if (ld > worst) worst = ld;
+        n++; frame++;
+        if (n == 30) {
+            int lo = 0, hi = 4 << 20;   /* largest free block */
+            while (lo < hi) { int mid = (lo + hi + 1) / 2; void *volatile p = __real_malloc(mid); if (p) { free(p); lo = mid; } else hi = mid - 1; }
+            FILE *f = fopen(ROOT "/save/perf.txt", frame == 30 ? "w" : "a");
+            if (f) {
+                void data_mem(int *, int *); int gb, cb; data_mem(&gb, &cb);
+                struct mallinfo mi = mallinfo();
+                fprintf(f, "[heap %4dK gfx %3dK code %3dK sfx %3luK] ", mi.uordblks / 1024, gb / 1024, cb / 1024, (unsigned long)sfx_bytes / 1024);
+                fprintf(f, "frame %5lu %-22s logic %4lu draw %4lu compose %4lu audio %3lu io %3lu native %4lu worst %4lu free %4dK fps %lu\n",
+                        (unsigned long)frame, cstr_of(vcstr(room_hdr(W.room)->name)),
+                        (unsigned long)(sum[PF_LOGIC] * 10 / 33514 / n), (unsigned long)(sum[PF_DRAW] * 10 / 33514 / n),
+                        (unsigned long)(sum[PF_COMPOSE] * 10 / 33514 / n), (unsigned long)(sum[PF_AUDIO] * 10 / 33514 / n),
+                        (unsigned long)(sum[PF_IO] * 10 / 33514 / n), (unsigned long)(sum[PF_NATIVE] * 10 / 33514 / n),
+                        (unsigned long)(worst * 10 / 33514), lo / 1024, (unsigned long)pf_last[PF_N]);
+                fclose(f);
+            }
+            for (int i = 0; i < PF_N; i++) sum[i] = 0;
+            worst = 0; n = 0;
+            if (frame % 600 == 0) {
+                void vm_fnprof_dump(int);
+                dbg("frame %lu: slowest functions", (unsigned long)frame);
+                vm_fnprof_dump(600);
+            }
+        }
+    }
+#endif
 }
 
 /* ------------------------------------------------------------------ audio
@@ -200,7 +247,9 @@ void plat_present(void) {
 #define MAXV 8
 typedef struct {
     int active, snd, loop, paused;
-    FILE *f; uint32_t len, pos;   /* samples, 16.16 fixed position for pitch */
+    FILE *f; uint32_t len, pos;   /* samples; pos is the current sample (a 16.16 position overflowed
+                                     after 65536 samples, so music looped its first 3 seconds) */
+    uint32_t frac;                /* fraction of a sample (16 bits), for pitch */
     uint32_t fpos;
     int32_t gain, target, step;  /* 0..65536 */
     int frames_left;
@@ -211,7 +260,6 @@ typedef struct {
 static Voice V[MAXV];
 static int16_t *sfx_cache[1024];
 static uint32_t sfx_len[1024];
-static uint32_t sfx_bytes;
 
 static int is_music(int s) { return !(sounds[s].flags & 1); }
 
@@ -229,9 +277,9 @@ static mm_word stream_cb(mm_word length, mm_addr dest, mm_stream_formats format)
         if (!s->active || !s->f || s->paused) continue;
         for (int i = 0; i < n; i++) {
             /* pitch: advance by s->pitch (16.16) per output sample */
-            uint32_t idx = s->pos >> 16;
+            uint32_t idx = s->pos;
             if (idx >= s->len) {
-                if (s->loop) { s->pos = 0; idx = 0; s->fpos = 0xFFFFFFFF; }
+                if (s->loop) { s->pos = 0; s->frac = 0; idx = 0; s->fpos = 0xFFFFFFFF; }
                 else { s->active = 0; break; }
             }
             /* read through a small buffer */
@@ -243,7 +291,9 @@ static mm_word stream_cb(mm_word length, mm_addr dest, mm_stream_formats format)
             }
             int32_t smp = rbuf[v][idx - s->fpos];
             acc[i] += (smp * (s->gain >> 4) * 5) >> 13;   /* x2.5: the stream is quieter than the hardware SFX channels */
-            s->pos += s->pitch;
+            s->frac += s->pitch;
+            s->pos += s->frac >> 16;
+            s->frac &= 0xFFFF;
             if (s->frames_left > 0) {
                 s->gain += s->step;
                 if (--s->frames_left == 0) s->gain = s->target;
@@ -301,7 +351,7 @@ int snd_play(int s, int loop, double prio) {
         if (!sfx_cache[s] && s < 1024) {
             uint32_t len; FILE *f = snd_file(s, &len);
             if (!f) return -1;
-            if (sfx_bytes + len * 2 > 400 * 1024)
+            if (sfx_bytes + len * 2 > 192 * 1024)
                 for (int i = 0; i < 1024; i++) if (sfx_cache[i]) { free(sfx_cache[i]); sfx_cache[i] = 0; sfx_bytes -= sfx_len[i] * 2; }
             sfx_cache[s] = malloc(len * 2);
             if (!sfx_cache[s]) { fclose(f); return -1; }
@@ -317,6 +367,37 @@ int snd_play(int s, int loop, double prio) {
     }
     return 100000 + v;
 }
+
+/* low memory (see __wrap_malloc): drop the sound effects no hardware channel is playing */
+static void voice_expire(Voice *x);
+static void sfx_release(void) {
+    for (int i = 0; i < 1024; i++) {
+        if (!sfx_cache[i]) continue;
+        int busy = 0;
+        for (int v = 0; v < MAXV; v++) { voice_expire(&V[v]); if (V[v].active && V[v].chan >= 0 && V[v].snd == i) busy = 1; }
+        if (!busy) { free(sfx_cache[i]); sfx_cache[i] = 0; sfx_bytes -= sfx_len[i] * 2; }
+    }
+}
+
+/* Every allocation goes through these (nds/Makefile links with --wrap): when the heap is out of
+   room, empty the caches (pictures not drawn this frame, bytecode not running, idle sound
+   effects) and try once more, instead of failing in the middle of a game event. */
+void *__real_malloc(size_t n);
+void *__real_calloc(size_t n, size_t m);
+void *__real_realloc(void *p, size_t n);
+static int low_memory(void) {
+    static int busy;
+    if (busy) return 0;
+    busy = 1;
+    void gfx_flush(void), code_release(void);
+    gfx_flush(); code_release(); sfx_release();
+    dbg("low memory: caches emptied");   /* still busy: an allocation in here just fails */
+    busy = 0;
+    return 1;
+}
+void *__wrap_malloc(size_t n) { void *p = __real_malloc(n); if (!p && n && low_memory()) p = __real_malloc(n); return p; }
+void *__wrap_calloc(size_t n, size_t m) { void *p = __real_calloc(n, m); if (!p && n && m && low_memory()) p = __real_calloc(n, m); return p; }
+void *__wrap_realloc(void *q, size_t n) { void *p = __real_realloc(q, n); if (!p && n && low_memory()) p = __real_realloc(q, n); return p; }
 
 static void voice_stop(Voice *x) {
     if (!x->active) return;
@@ -351,13 +432,13 @@ static void do_gain(Voice *x, double g, int ms) {
 }
 static void do_pitch(Voice *x, double p, int u) { (void)u; x->pitch = (uint32_t)(p * 65536); if (x->chan >= 0) soundSetFreq(x->chan, (int)(22050 * p)); }
 static void do_pause(Voice *x, double p, int u) { (void)u; x->paused = p > 0.5; if (x->chan >= 0 && p > 0.5) soundPause(x->chan); else if (x->chan >= 0) soundResume(x->chan); }
-static void do_pos(Voice *x, double p, int u) { (void)u; x->pos = (uint32_t)(p * 22050) << 16; x->fpos = 0xFFFFFFFF; }
+static void do_pos(Voice *x, double p, int u) { (void)u; x->pos = p > 0 ? (uint32_t)(p * 22050) : 0; x->frac = 0; x->fpos = 0xFFFFFFFF; }
 void snd_gain(int h, double g, int ms) { each(h, do_gain, g, ms); }
 void snd_pitch(int h, double p) { each(h, do_pitch, p, 0); }
 void snd_pause(int h, int p) { each(h, do_pause, p, 0); }
 double snd_get_gain(int h) { Voice *x = vh(h); return x ? x->gain / 65536.0 : 0; }
 double snd_get_pitch(int h) { Voice *x = vh(h); return x ? x->pitch / 65536.0 : 1; }
-double snd_get_pos(int h) { Voice *x = vh(h); return x ? (x->pos >> 16) / 22050.0 : 0; }
+double snd_get_pos(int h) { Voice *x = vh(h); return x ? x->pos / 22050.0 : 0; }
 void snd_set_pos(int h, double p) { each(h, do_pos, p, 0); }
 void snd_update(void) { uint32_t t = plat_ticks(); mmStreamUpdate(); prof[PF_AUDIO] += plat_ticks() - t; }
 

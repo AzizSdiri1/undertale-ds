@@ -114,6 +114,9 @@ const char *string_get(int idx, int *len);
 uint32_t string_hash(int idx);
 int string_find(const char *s);     /* constant table index or -1 (linear, slow: init only) */
 const uint16_t *gfx_get(const TPage *t);
+/* pixels of the rectangle (u0,v0,w,h) of a page item, w*h <= 128*128; *stride is set to the row
+   length.  Big pictures are read straight from the file instead of being cached whole. */
+const uint16_t *gfx_rect(const TPage *t, int u0, int v0, int w, int h, int *stride);
 void gfx_flush(void);  /* rgb555|alpha pixels, w*h */
 const uint8_t *mask_get(int spr, int frame);
 int asset_find(const char *name);   /* resolves a resource name to its index (any type) */

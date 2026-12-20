@@ -3,8 +3,11 @@
 #include <string.h>
 
 #ifdef NDS
-#define GFX_BUDGET (900 * 1024)
-#define CODE_BUDGET (600 * 1024)
+/* pictures are only kept to upload them to VRAM (big ones are read tile by tile, see gfx_rect),
+   so this can stay small next to the compiled game code */
+#define GFX_BUDGET (384 * 1024)
+/* bytecode of the code entries that are not compiled (build/aot_ds); the largest, SCR_TEXT, is 146 KB */
+#define CODE_BUDGET (320 * 1024)
 #define CSTR_BUDGET (128 * 1024)
 #else
 #define GFX_BUDGET (64 * 1024 * 1024)
@@ -201,12 +204,20 @@ static void gc_insert(GC e) {
 }
 /* drop every cached picture not drawn this frame (used when memory runs out) */
 void gfx_flush(void) {
+    /* allocates nothing: it runs when memory has run out (see the DS's __wrap_malloc) */
+    static GC keep[256];
+    int nk = 0;
     for (int k = 0; k < gc_cap; k++)
-        if (gc_tab[k].px && gc_tab[k].use != W.frame) { gc_bytes -= gc_tab[k].bytes; free(gc_tab[k].px); gc_tab[k].px = 0; gc_n--; }
-    GC *old = gc_tab; int oc = gc_cap;
-    gc_tab = calloc(gc_cap, sizeof(GC)); gc_n = 0; gc_bytes = 0;
-    for (int k = 0; k < oc; k++) if (old[k].px) gc_insert(old[k]);
-    free(old);
+        if (gc_tab[k].px && gc_tab[k].use == W.frame) { if (nk == 256) return; keep[nk++] = gc_tab[k]; }
+    for (int k = 0; k < gc_cap; k++)
+        if (gc_tab[k].px && gc_tab[k].use != W.frame) free(gc_tab[k].px);
+    memset(gc_tab, 0, gc_cap * sizeof(GC)); gc_n = 0; gc_bytes = 0;
+    for (int i = 0; i < nk; i++) gc_insert(keep[i]);
+}
+/* drop the bytecode of every code entry that is not running */
+void code_release(void) {
+    for (int i = 0; i < n_codes; i++)
+        if (code_ptr[i] && !code_pins[i]) { free(code_ptr[i]); code_ptr[i] = 0; code_bytes -= codes[i].len; }
 }
 const uint16_t *gfx_get(const TPage *t) {
     if (t->gfx < 0 || t->w <= 0) return 0;
@@ -243,6 +254,30 @@ const uint16_t *gfx_get(const TPage *t) {
     gc_insert(e);
     return e.px;
 }
+
+/* The DS uploads big pictures as 64x64 tiles: caching a room background whole would take
+   300-500 KB of 16-bit pixels, which a fragmented 4 MB heap often cannot give (the upload then
+   failed, and was retried every frame).  Pictures above GFX_WHOLE_MAX are read tile by tile. */
+#define GFX_WHOLE_MAX (64 * 1024)
+const uint16_t *gfx_rect(const TPage *t, int u0, int v0, int w, int h, int *stride) {
+    static uint16_t tile[128 * 128];
+    if (t->gfx < 0 || t->w <= 0) return 0;
+    if (t->w * t->h * 2 <= GFX_WHOLE_MAX || w * h > 128 * 128) {
+        const uint16_t *px = gfx_get(t);
+        *stride = t->w;
+        return px ? px + v0 * t->w + u0 : 0;
+    }
+    /* already cached whole (drawn by the software renderer)? */
+    int i = ((uint32_t)t->gfx * 2654435761u) & (gc_cap - 1);
+    for (; gc_tab[i].px; i = (i + 1) & (gc_cap - 1))
+        if (gc_tab[i].off == t->gfx) { gc_tab[i].use = W.frame; *stride = t->w; return gc_tab[i].px + v0 * t->w + u0; }
+    for (int y = 0; y < h; y++) rd(f_gfx, t->gfx + ((long)(v0 + y) * t->w + u0) * 2, tile + y * w, w * 2);
+    *stride = w;
+    return tile;
+}
+
+/* memory accounting for the DS test builds (nds.c) */
+void data_mem(int *gfx, int *code) { *gfx = gc_bytes; *code = code_bytes; }
 
 /* ---------------------------------------------------------------- masks */
 static uint8_t **mask_cache;

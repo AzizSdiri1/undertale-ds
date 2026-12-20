@@ -1,3 +1,12 @@
 SRC = src/data.c src/value.c src/vm.c src/world.c src/draw.c src/builtins.c src/host.c
-host: $(SRC) src/rt.h
-	gcc -O2 -g -Wall -Wno-misleading-indentation -o build/ut_host $(SRC) `pkg-config --cflags --libs sdl2` -lm
+CFLAGS = -O2 -g -Wall -Wno-misleading-indentation
+# native game code from tools/aot.py, if you generated it (leave the folder out to interpret everything)
+AOT ?= build/aot
+AOTOBJ = $(patsubst $(AOT)/%.c,build/obj/%.o,$(wildcard $(AOT)/*.c))
+
+host: $(SRC) src/rt.h src/aot.h $(AOTOBJ)
+	gcc $(CFLAGS) -o build/ut_host $(SRC) $(AOTOBJ) `pkg-config --cflags --libs sdl2` -lm
+
+build/obj/%.o: $(AOT)/%.c src/aot.h src/rt.h
+	@mkdir -p build/obj
+	gcc $(CFLAGS) -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Isrc -c $< -o $@

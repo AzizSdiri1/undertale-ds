@@ -899,9 +899,24 @@ void world_frame(void) {
 }
 
 /* ------------------------------------------------------------------ input */
+/* test routes (tests/route_*.txt, the DS autoplay build): a button word with bit 31 set is a
+   command instead: 0x80000000 | object << 12 | group starts battle `group` the way the game's
+   encounter objects do (global.battlegroup = group; instance_create(0, 0, object)). */
+static void route_command(uint32_t b) {
+    static uint32_t done;
+    if (b == done) return;
+    done = b;
+    int group = b & 0xFFF, obj = (b >> 12) & 0x7FFFF;
+    for (int k = 0; k < n_names; k++)
+        if (!strcmp(names[k], "battlegroup")) { vunref(globals[k]); globals[k] = vreal(group); }
+    if (obj < n_objects) inst_create(0, 0, obj, 0, 1);
+    dbg("route: battle group %d via object %d", group, obj);
+}
+
 void input_update(uint32_t b) {
     static uint8_t prev[256];
     uint8_t now[256] = { 0 };
+    if (b & 0x80000000u) { route_command(b); b = 0; }
     if (b & BTN_LEFT) now[37] = 1;
     if (b & BTN_UP) now[38] = 1;
     if (b & BTN_RIGHT) now[39] = 1;
