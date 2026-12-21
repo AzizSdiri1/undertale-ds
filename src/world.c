@@ -27,13 +27,71 @@ int inst_is(Inst *i, int target) {
     if (target == -3) return 1;
     return obj_is(i->obj, target);
 }
+/* Live instances of an object and its descendants, in instance order.  Built on demand and kept
+   until the instance list changes (inst_gen: creation, destruction, removal, activation, object
+   change), so the many "obj.x" / instance_exists / collision queries a frame makes stop scanning
+   every instance of the room.  The array is only valid until the next obj_insts call: anyone who
+   runs game code while walking it must copy it first. */
+uint32_t inst_gen = 1;
+typedef struct { uint32_t gen; int off, n; } OCache;
+static OCache *ocache; static Inst **opool; static int opool_n, opool_cap; static uint32_t opool_gen;
+Inst **obj_insts(int obj, int *count) {
+    if (!ocache) ocache = calloc(n_objects, sizeof(OCache));
+    if (!ocache || obj < 0 || obj >= n_objects) { *count = 0; return opool; }
+    if (opool_gen != inst_gen) { opool_gen = inst_gen; opool_n = 0; }
+    OCache *c = &ocache[obj];
+    if (c->gen != inst_gen) {
+        c->gen = inst_gen; c->off = opool_n; c->n = 0;
+        for (int k = 0; k < n_insts; k++) {
+            Inst *i = insts[k];
+            if (i->dead || !obj_is(i->obj, obj)) continue;
+            if (opool_n == opool_cap) {
+                Inst **p = realloc(opool, (opool_cap ? opool_cap * 2 : 256) * sizeof(Inst *));
+                if (!p) { c->gen = 0; *count = 0; return opool; }
+                opool = p; opool_cap = opool_cap ? opool_cap * 2 : 256;
+            }
+            opool[opool_n++] = i; c->n++;
+        }
+    }
+    *count = c->n;
+    return opool + c->off;
+}
+
 Inst *inst_find(int id) {
     for (int k = 0; k < n_insts; k++) if (insts[k]->id == id && !insts[k]->dead) return insts[k];
     return 0;
 }
 int sprite_count(int spr) { return spr >= 0 && spr < n_sprites ? sprites[spr]->nframes : 0; }
 
+/* Objects never change, so event lookups are cached: a direct-mapped table of recent answers, and
+   per object the event types it has anywhere along its parent chain (lets the per-frame passes
+   skip the many instances with nothing to run) */
+typedef struct { int obj, type, sub, res; } EvCache;
+static EvCache evc[512];
+static uint16_t *evtypes;
+static int event_find_(int obj, int type, int sub);
 int event_find(int obj, int type, int sub) {
+    unsigned h = ((unsigned)obj * 2654435761u ^ (unsigned)type * 40503u ^ (unsigned)sub * 97u) & 511;
+    EvCache *e = &evc[h];
+    if (e->obj == obj + 1 && e->type == type && e->sub == sub) return e->res;
+    int r = event_find_(obj, type, sub);
+    e->obj = obj + 1; e->type = type; e->sub = sub; e->res = r;
+    return r;
+}
+int obj_has_events(int obj, int type) {
+    if (!evtypes) {
+        evtypes = calloc(n_objects, sizeof(uint16_t));
+        if (!evtypes) return 1;
+        for (int o = 0; o < n_objects; o++) {
+            uint16_t m = 0x8000;   /* computed */
+            for (int p = o, g = 0; p >= 0 && g < 64; p = objects[p]->parent, g++)
+                for (int k = 0; k < objects[p]->nev; k++) if (objects[p]->ev[k].type < 15) m |= 1 << objects[p]->ev[k].type;
+            evtypes[o] = m;
+        }
+    }
+    return obj < 0 || obj >= n_objects || type >= 15 || (evtypes[obj] >> type & 1);
+}
+static int event_find_(int obj, int type, int sub) {
     for (int guard = 0; obj >= 0 && guard < 64; guard++) {
         ObjDef *o = objects[obj];
         for (int e = 0; e < o->nev; e++)
@@ -81,6 +139,7 @@ Inst *inst_create(double x, double y, int obj, int id, int run_create) {
     for (int k = 0; k < 12; k++) i->alarm[k] = -1;
     if (n_insts == cap_insts) { cap_insts = cap_insts ? cap_insts * 2 : 256; insts = realloc(insts, cap_insts * sizeof(Inst *)); }
     insts[n_insts++] = i;
+    inst_gen++;
     if (run_create) { event_perform(i, i, 0, 0); i->created = 1; }
     return i;
 }
@@ -89,6 +148,7 @@ void inst_destroy(Inst *i, int run_event) {
     if (!i || i->dead) return;
     if (run_event) event_perform(i, i, 1, 0);
     i->dead = 1;
+    inst_gen++;
 }
 
 static void inst_free(Inst *i) {
@@ -105,6 +165,7 @@ static void compact(void) {
         if (insts[k]->dead) inst_free(insts[k]);
         else insts[j++] = insts[k];
     }
+    if (j != n_insts) inst_gen++;
     n_insts = j;
 }
 
@@ -193,8 +254,22 @@ static int mask_hit(Inst *i, double ix, double iy, double px, double py) {
     return (m[ly * ((sp->w + 7) / 8) + (lx >> 3)] >> (7 - (lx & 7))) & 1;
 }
 
+/* cheap test first: unscaled, unrotated boxes that are clearly apart (integer maths; the exact
+   test below needs a dozen software double operations) */
+static int clearly_apart(Inst *a, double ax, double ay, Inst *b) {
+    if (a->angle != 0 || b->angle != 0 || a->xscale != 1 || a->yscale != 1 || b->xscale != 1 || b->yscale != 1) return 0;
+    if (ax < -30000 || ax > 30000 || ay < -30000 || ay > 30000 || b->x < -30000 || b->x > 30000 || b->y < -30000 || b->y > 30000) return 0;
+    SpriteDef *p = sprites[inst_mask_sprite(a)], *q = sprites[inst_mask_sprite(b)];
+    int axi = (int)ax, ayi = (int)ay, bxi = (int)b->x, byi = (int)b->y;   /* within 1 of the real values */
+    int al = axi + p->ml - p->ox - 1, ar = axi + p->mr + 1 - p->ox + 1, at = ayi + p->mt - p->oy - 1, ab = ayi + p->mb + 1 - p->oy + 1;
+    int bl = bxi + q->ml - q->ox - 1, br = bxi + q->mr + 1 - q->ox + 1, bt = byi + q->mt - q->oy - 1, bb = byi + q->mb + 1 - q->oy + 1;
+    return ar < bl || br < al || ab < bt || bb < at;
+}
+
 int inst_collide(Inst *a, double ax, double ay, Inst *b) {
     if (inst_mask_sprite(a) < 0 || inst_mask_sprite(b) < 0) return 0;
+    if (inst_mask_sprite(a) >= n_sprites || inst_mask_sprite(b) >= n_sprites) return 0;
+    if (clearly_apart(a, ax, ay, b)) return 0;
     double l1, t1, r1, b1, l2, t2, r2, b2;
     inst_bbox(a, ax, ay, &l1, &t1, &r1, &b1);
     inst_bbox(b, b->x, b->y, &l2, &t2, &r2, &b2);
@@ -473,6 +548,7 @@ static void load_room(int r) {
                 else s->l[s->n++] = i;
             }
             n_insts = j;
+            inst_gen++;
         } else {
             for (int k = 0; k < n_insts; k++) if (!insts[k]->persistent) insts[k]->dead = 1;
         }
@@ -509,6 +585,7 @@ static void load_room(int r) {
             if (n_insts == cap_insts) { cap_insts *= 2; insts = realloc(insts, cap_insts * sizeof(Inst *)); }
             insts[n_insts++] = s->l[k];
         }
+        inst_gen++;
         free(s->l); s->l = 0; s->n = 0; s->used = 0;
     } else {
         RoomInst *ri = room_insts(r);
@@ -568,7 +645,7 @@ static void dispatch(int type, int sub) {
     int n = n_insts;
     for (int k = 0; k < n && k < n_insts; k++) {
         Inst *i = insts[k];
-        if (!i->dead && i->active) event_perform(i, i, type, sub);
+        if (!i->dead && i->active && obj_has_events(i->obj, type)) event_perform(i, i, type, sub);
     }
 }
 
@@ -578,7 +655,7 @@ static void keyboard_events(int type, uint8_t *state) {
     int n = n_insts;
     for (int k = 0; k < n && k < n_insts; k++) {
         Inst *i = insts[k];
-        if (i->dead || !i->active) continue;
+        if (i->dead || !i->active || !obj_has_events(i->obj, type)) continue;
         /* collect distinct subs along the parent chain */
         int seen[64]; int ns = 0;
         for (int o = i->obj, g = 0; o >= 0 && g < 32; o = objects[o]->parent, g++) {
@@ -602,8 +679,9 @@ static void collisions(void) {
     int n = n_insts;
     for (int k = 0; k < n && k < n_insts; k++) {
         Inst *a = insts[k];
-        if (a->dead || !a->active) continue;
+        if (a->dead || !a->active || !obj_has_events(a->obj, 4)) continue;
         int seen[64]; int ns = 0;
+        static Inst **cl; static int cl_cap;
         for (int o = a->obj, g = 0; o >= 0 && g < 32; o = objects[o]->parent, g++) {
             ObjDef *od = objects[o];
             for (int e = 0; e < od->nev; e++) {
@@ -612,16 +690,26 @@ static void collisions(void) {
                 for (int q = 0; q < ns; q++) dup |= seen[q] == target;
                 if (dup || ns >= 64) continue;
                 seen[ns++] = target;
-                for (int m = 0; m < n_insts; m++) {
-                    Inst *b = insts[m];
-                    if (b == a || b->dead || !b->active || !obj_is(b->obj, target)) continue;
+                /* the candidates, copied: the events below may change the instance list */
+                int nb; Inst **ol = obj_insts(target, &nb);
+                if (nb > cl_cap) { Inst **p = realloc(cl, nb * sizeof(Inst *)); if (!p) continue; cl = p; cl_cap = nb; }
+                memcpy(cl, ol, nb * sizeof(Inst *));
+                for (int m = 0; m < nb; m++) {
+                    Inst *b = cl[m];
+                    if (b == a || b->dead || !b->active) continue;
                     if (!inst_collide(a, a->x, a->y, b)) continue;
-                    if (b->solid || a->solid) { a->x = a->xprev; a->y = a->yprev; }
+                    /* with a solid instance involved, GameMaker puts BOTH instances back where they
+                       were before this step, runs the event, then moves both again by their speed
+                       and puts both back if they still overlap (pushable rocks rely on this: the
+                       event moves the rock and the player together) */
+                    int solid = b->solid || a->solid;
+                    if (solid) { a->x = a->xprev; a->y = a->yprev; b->x = b->xprev; b->y = b->yprev; }
                     event_perform(a, b, 4, target);
                     if (a->dead) break;
-                    if (b->solid || a->solid) {
+                    if (solid && !b->dead) {
                         a->x += a->hspeed; a->y += a->vspeed;
-                        if (inst_collide(a, a->x, a->y, b)) { a->x = a->xprev; a->y = a->yprev; }
+                        b->x += b->hspeed; b->y += b->vspeed;
+                        if (inst_collide(a, a->x, a->y, b)) { a->x = a->xprev; a->y = a->yprev; b->x = b->xprev; b->y = b->yprev; }
                     }
                 }
                 if (a->dead) break;
@@ -635,12 +723,13 @@ static void motion(void) {
     for (int k = 0; k < n_insts; k++) {
         Inst *i = insts[k];
         if (i->dead || !i->active) continue;
-        if (i->friction != 0 && i->speed != 0) {
+        /* (zero tests on the bits: most instances do not move) */
+        if (!dis_zero(i->friction) && !dis_zero(i->speed)) {
             double s = i->speed > 0 ? i->speed - i->friction : i->speed + i->friction;
             if ((i->speed > 0 && s < 0) || (i->speed < 0 && s > 0)) s = 0;
             i->speed = s; inst_set_hv(i);
         }
-        if (i->gravity != 0) {
+        if (!dis_zero(i->gravity)) {
             double d = i->gravdir * M_PI / 180;
             i->hspeed += i->gravity * cos(d);
             i->vspeed -= i->gravity * sin(d);
@@ -648,7 +737,8 @@ static void motion(void) {
         }
         extern void path_step(Inst *i);
         if (i->path >= 0) path_step(i);
-        i->x += i->hspeed; i->y += i->vspeed;
+        if (!dis_zero(i->hspeed)) i->x += i->hspeed;
+        if (!dis_zero(i->vspeed)) i->y += i->vspeed;
     }
 }
 
@@ -697,21 +787,61 @@ static void update_view(void) {
     }
 }
 
-/* draw list */
-typedef struct { double depth; int kind; int idx; } DItem;
+/* draw list, sorted by depth (deepest first).  The depth is turned into an integer key with the
+   same order, because comparing doubles is a software routine on the DS and a big room sorts
+   hundreds of items every frame. */
+typedef struct { uint64_t key; int kind; int idx; } DItem;
+static inline uint64_t depth_key(double d) {
+    union { double d; uint64_t u; } c; c.d = d;
+    if (c.u == 0x8000000000000000ull) c.u = 0;   /* -0 sorts with 0 */
+    return c.u >> 63 ? ~c.u : c.u | 0x8000000000000000ull;
+}
 static int dcmp(const void *a, const void *b) {
     const DItem *x = a, *y = b;
-    if (x->depth != y->depth) return x->depth < y->depth ? 1 : -1;
+    if (x->key != y->key) return x->key < y->key ? 1 : -1;
     if (x->kind != y->kind) return x->kind - y->kind;  /* tiles under instances at same depth */
     return x->idx - y->idx;
 }
+/* each room tile's bounds in whole pixels, for culling with integer compares */
+typedef struct { int16_t x0, y0, x1, y1; uint8_t unit; } TileBox;   /* unit: drawn at scale 1 */
+static int *tile_order;   /* the room's tiles in drawing order (deepest first, then file order) */
+static RoomTile *order_t;
+static int tile_cmp(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    if (order_t[x].depth != order_t[y].depth) return order_t[x].depth < order_t[y].depth ? 1 : -1;
+    return x - y;
+}
+static TileBox *tile_box(int room, RoomTile *t, int nt) {
+    static TileBox *tb; static int tb_room = -1, tb_cap;
+    if (tb_room == room) return tb;
+    if (nt > tb_cap) {
+        TileBox *p = realloc(tb, nt * sizeof(TileBox)); int *o = realloc(tile_order, nt * sizeof(int));
+        if (p) tb = p;
+        if (o) tile_order = o;
+        if (!p || !o) { tb_room = -1; return 0; }
+        tb_cap = nt;
+    }
+    for (int k = 0; k < nt; k++) tile_order[k] = k;
+    order_t = t; qsort(tile_order, nt, sizeof(int), tile_cmp);
+    for (int k = 0; k < nt; k++) {
+        double xa = t[k].x, xb = t[k].x + t[k].w * t[k].xs, ya = t[k].y, yb = t[k].y + t[k].h * t[k].ys;
+        if (xb < xa) { double s = xa; xa = xb; xb = s; }
+        if (yb < ya) { double s = ya; ya = yb; yb = s; }
+        tb[k].x0 = (int16_t)floor(xa); tb[k].x1 = (int16_t)ceil(xb);
+        tb[k].y0 = (int16_t)floor(ya); tb[k].y1 = (int16_t)ceil(yb);
+        tb[k].unit = t[k].xs == 1 && t[k].ys == 1;
+    }
+    tb_room = room;
+    return tb;
+}
 
+static double draw_y0, draw_y1;   /* world rows the screens can show this frame (see draw_world) */
 static void draw_background_layer(int fg) {
     for (int k = 0; k < 8; k++) {
         if (!W.bg_visible[k] || W.bg_fg[k] != fg || W.bg_index[k] < 0) continue;
         BgDef *b = &backgrounds[W.bg_index[k]];
         double x = W.bg_x[k], y = W.bg_y[k];
-        double vx = D.ox, vy = D.oy, vw = SCREEN_W / D.scale, vh = SCREEN_H / D.scale;
+        double vx = D.ox, vy = draw_y0, vw = SCREEN_W / D.scale, vh = draw_y1 - draw_y0;
         if (b->w <= 0 || b->h <= 0) continue;
         double x0 = x, y0 = y, x1 = x, y1 = y;
         if (W.bg_htiled[k]) { x0 = vx - fmod(fmod(vx - x, b->w) + b->w, b->w); x1 = vx + vw; }
@@ -724,7 +854,7 @@ static void draw_background_layer(int fg) {
 
 void draw_self_inst(Inst *i) {
     if (i->sprite >= 0)
-        draw_sprite_ext(i->sprite, (int)floor(i->image_index), i->x, i->y, i->xscale, i->yscale, i->angle, i->blend, i->alpha);
+        draw_sprite_ext(i->sprite, dfloor_i(i->image_index), i->x, i->y, i->xscale, i->yscale, i->angle, i->blend, i->alpha);
 }
 
 static DItem *dl; static int dl_cap;
@@ -778,6 +908,24 @@ static void draw_world(void) {
         if (split_px < 0) split_px = 0;
         if (split_px > render_h) split_px = render_h;
     } else split_room = -1;
+    /* the world rows to draw (world coordinates) */
+    draw_y0 = D.oy; draw_y1 = D.oy + SCREEN_H / D.scale;
+#ifdef NDS
+    if (layout == 0) {
+        /* DS overworld: the two screens are one 256x384 window.  It starts at the view's top row
+           when the whole room fits in 384 rows, else it keeps the view's middle in the lower half
+           of the top screen and shows the room below it on the bottom screen. */
+        extern int gpu_ry0, gpu_ry1;
+        int oy = (int)floor(D.oy), wy = oy;
+        if (D.scale == 1 && W.view_enabled) {
+            if (W.room_h <= 384) wy = 0;
+            else { wy = oy - 30; if (wy > W.room_h - 384) wy = W.room_h - 384; if (wy < 0) wy = 0; }
+            if (wy > oy) wy = oy;
+        }
+        gpu_ry0 = (int)((wy - D.oy) * D.scale); gpu_ry1 = gpu_ry0 + 384;
+        draw_y0 = D.oy + gpu_ry0 / D.scale; draw_y1 = D.oy + gpu_ry1 / D.scale;
+    }
+#endif
     W.view_current = 0;
     draw_clear(W.bg_show_color ? W.bg_color : 0);
     draw_background_layer(0);
@@ -786,21 +934,69 @@ static void draw_world(void) {
     if (dl_cap < nt + n_insts) { dl_cap = nt + n_insts + 256; dl = realloc(dl, dl_cap * sizeof(DItem)); }
     int n = 0;
     RoomTile *t = room_tiles(W.room);
-    double vx0 = D.ox, vy0 = D.oy, vx1 = D.ox + SCREEN_W / D.scale, vy1 = D.oy + SCREEN_H / D.scale;
-    for (int k = 0; k < nt; k++) {
+    double vx0 = D.ox, vy0 = draw_y0, vx1 = D.ox + SCREEN_W / D.scale, vy1 = draw_y1;
+    TileBox *tb = n_tlayers ? 0 : tile_box(W.room, t, nt);
+    if (tb) {
+        /* no tile layer was moved or hidden: integer culling (a tile right on the edge may be kept) */
+        int ix0 = (int)floor(vx0), iy0 = (int)floor(vy0), ix1 = (int)ceil(vx1), iy1 = (int)ceil(vy1);
+        /* the tiles come out already sorted (tile_order); only the instances need sorting, then
+           the two lists are merged */
+        static DItem *di; static int di_cap;
+        if (di_cap < n_insts) { DItem *p = realloc(di, (n_insts + 64) * sizeof(DItem)); if (p) { di = p; di_cap = n_insts + 64; } }
+        int dk = 0, have = 0, nti = 0; uint64_t key = 0;
+        for (int j = 0; j < nt; j++) {
+            int k = tile_order[j];
+            if (tb[k].x0 > ix1 || tb[k].y0 > iy1 || tb[k].x1 < ix0 || tb[k].y1 < iy0) continue;
+            if (!have || t[k].depth != dk) { dk = t[k].depth; key = depth_key(dk); have = 1; }
+            dl[n++] = (DItem){ key, 0, k };
+        }
+        if (di_cap >= n_insts) {
+            for (int k = 0; k < n_insts; k++)
+                if (!insts[k]->dead && insts[k]->visible && insts[k]->active) di[nti++] = (DItem){ depth_key(insts[k]->depth), 1, k };
+            qsort(di, nti, sizeof(DItem), dcmp);
+            /* merge from the back into dl (it has room for both) */
+            int a = n - 1, b = nti - 1, w = n + nti - 1;
+            while (b >= 0) dl[w--] = a >= 0 && dcmp(&dl[a], &di[b]) > 0 ? dl[a--] : di[b--];
+            n += nti;
+            goto sorted;
+        }
+    } else for (int k = 0; k < nt; k++) {
         double dx = 0, dy = 0; int hidden = 0;
         for (int q = 0; q < n_tlayers; q++) if (tlayers[q].depth == t[k].depth) { hidden = tlayers[q].hidden; dx = tlayers[q].dx; dy = tlayers[q].dy; }
         if (hidden) continue;
         double x = t[k].x + dx, y = t[k].y + dy;
         if (x > vx1 || y > vy1 || x + t[k].w * t[k].xs < vx0 || y + t[k].h * t[k].ys < vy0) continue;
-        dl[n++] = (DItem){ t[k].depth, 0, k };
+        dl[n++] = (DItem){ depth_key(t[k].depth), 0, k };
     }
     for (int k = 0; k < n_insts; k++)
-        if (!insts[k]->dead && insts[k]->visible && insts[k]->active) dl[n++] = (DItem){ insts[k]->depth, 1, k };
+        if (!insts[k]->dead && insts[k]->visible && insts[k]->active) dl[n++] = (DItem){ depth_key(insts[k]->depth), 1, k };
     qsort(dl, n, sizeof(DItem), dcmp);
+sorted:;
+#ifdef NDS
+    /* the overworld text box (obj_dialoguer, its writer and the face beside it) is drawn as its
+       own group, which plat_present puts at the bottom of the bottom screen */
+    extern int gpu_bottom, gpu_dialog;
+    static int menu_obj = -2, dlg_obj, writer_obj, face_obj;
+    if (menu_obj == -2) {
+        menu_obj = asset_find("obj_overworldcontroller"); dlg_obj = asset_find("obj_dialoguer");
+        writer_obj = asset_find("obj_base_writer"); face_obj = asset_find("obj_face");
+    }
+    int dlg_on = 0;
+    if (layout == 0 && dlg_obj >= 0) obj_insts(dlg_obj, &dlg_on);
+    /* tiles at 1:1 on a whole-pixel view go through the renderer's integer path */
+    int tile_fast = tb && D.scale == 1 && D.ox == (int)D.ox && D.oy == (int)D.oy, tox = (int)D.ox, toy = (int)D.oy;
+    void gpu_tile(const TPage *tp, int l, int t, int w, int h, int X, int Y);
+#endif
     /* remember instance pointers: draw events may create/destroy */
     for (int k = 0; k < n; k++) {
         if (dl[k].kind == 0) {
+#ifdef NDS
+            if (tile_fast && tb[dl[k].idx].unit) {
+                RoomTile *tt = &room_tiles(W.room)[dl[k].idx];
+                gpu_tile(&backgrounds[tt->bg].t, tt->sx, tt->sy, tt->w, tt->h, tt->x - tox, tt->y - toy);
+                continue;
+            }
+#endif
             RoomTile *tt = &room_tiles(W.room)[dl[k].idx];
             double dx = 0, dy = 0;
             for (int q = 0; q < n_tlayers; q++) if (tlayers[q].depth == tt->depth) { dx = tlayers[q].dx; dy = tlayers[q].dy; }
@@ -810,9 +1006,9 @@ static void draw_world(void) {
             Inst *i = insts[dl[k].idx];
             if (i->dead) continue;
 #ifdef NDS
-            extern int gpu_bottom; static int menu_obj = -2;
-            if (menu_obj == -2) menu_obj = asset_find("obj_overworldcontroller");
             gpu_bottom = menu_obj >= 0 && obj_is(i->obj, menu_obj);
+            gpu_dialog = dlg_on && (obj_is(i->obj, dlg_obj) || (writer_obj >= 0 && obj_is(i->obj, writer_obj)) ||
+                                    (face_obj >= 0 && obj_is(i->obj, face_obj)));
 #endif
 #ifdef NDS
             /* expensive draw events (the text writer) whose instance state is unchanged since last
@@ -824,7 +1020,7 @@ static void draw_world(void) {
                 if (!event_perform(i, i, 8, 0)) draw_self_inst(i);
                 dcache_store(i, sig, mark, vm_icount - ic);
             }
-            gpu_bottom = 0;
+            gpu_bottom = gpu_dialog = 0;
 #else
             if (!event_perform(i, i, 8, 0)) draw_self_inst(i);
 #endif
@@ -901,11 +1097,32 @@ void world_frame(void) {
 /* ------------------------------------------------------------------ input */
 /* test routes (tests/route_*.txt, the DS autoplay build): a button word with bit 31 set is a
    command instead: 0x80000000 | object << 12 | group starts battle `group` the way the game's
-   encounter objects do (global.battlegroup = group; instance_create(0, 0, object)). */
+   encounter objects do (global.battlegroup = group; instance_create(0, 0, object)).
+   With bits 31 and 30 set it is 0xC0000000 | op << 24 | arg, to jump to a scene:
+     op 0: global.plot = arg       op 1: room_goto(arg)
+     op 2: player x = arg          op 3: player y = arg
+     op 4: instance_create(player x, player y, arg) */
+static Inst *route_player(void) {
+    static int pl = -2;
+    if (pl == -2) pl = asset_find("obj_mainchara");
+    for (int k = 0; k < n_insts; k++) if (!insts[k]->dead && insts[k]->obj == pl) return insts[k];
+    return 0;
+}
 static void route_command(uint32_t b) {
     static uint32_t done;
     if (b == done) return;
     done = b;
+    if (b & 0x40000000u) {
+        int op = (b >> 24) & 0x3F, arg = b & 0xFFFFFF;
+        Inst *p = route_player();
+        if (op == 0) { for (int k = 0; k < n_names; k++) if (!strcmp(names[k], "plot")) { vunref(globals[k]); globals[k] = vreal(arg); } }
+        else if (op == 1) room_goto(arg);
+        else if (op == 2 && p) p->x = p->xprev = arg;
+        else if (op == 3 && p) p->y = p->yprev = arg;
+        else if (op == 4 && p && arg < n_objects) inst_create(p->x, p->y, arg, 0, 1);
+        dbg("route: op %d arg %d", op, arg);
+        return;
+    }
     int group = b & 0xFFF, obj = (b >> 12) & 0x7FFFF;
     for (int k = 0; k < n_names; k++)
         if (!strcmp(names[k], "battlegroup")) { vunref(globals[k]); globals[k] = vreal(group); }

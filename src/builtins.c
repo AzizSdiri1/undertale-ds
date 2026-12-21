@@ -163,18 +163,33 @@ F(action_kill_object) { UNUSED; inst_destroy(self, 1); R(0); }
 F(instance_exists) {
     UNUSED;
     int t = I(0);
+    if (t >= 0 && t < 100000) {
+        int c; Inst **l = obj_insts(t, &c);
+        for (int k = 0; k < c; k++) if (l[k]->active) R(1);
+        R(0);
+    }
     for (int k = 0; k < n_insts; k++) if (insts[k]->active && inst_is(insts[k], t)) R(1);
     R(0);
 }
 F(instance_number) {
     UNUSED;
     int t = I(0), c = 0;
+    if (t >= 0 && t < 100000) {
+        int m; Inst **l = obj_insts(t, &m);
+        for (int k = 0; k < m; k++) if (l[k]->active) c++;
+        R(c);
+    }
     for (int k = 0; k < n_insts; k++) if (insts[k]->active && inst_is(insts[k], t)) c++;
     R(c);
 }
 F(instance_find) {
     UNUSED;
     int t = I(0), want = I(1), c = 0;
+    if (t >= 0 && t < 100000) {
+        int m; Inst **l = obj_insts(t, &m);
+        for (int k = 0; k < m; k++) if (l[k]->active) { if (c == want) R(l[k]->id); c++; }
+        R(-4);
+    }
     for (int k = 0; k < n_insts; k++) if (insts[k]->active && inst_is(insts[k], t)) { if (c == want) R(insts[k]->id); c++; }
     R(-4);
 }
@@ -191,15 +206,15 @@ F(instance_change) {
     UNUSED;
     if (!self) R(0);
     if (I(1)) event_perform(self, self, 1, 0);
-    self->obj = I(0);
+    self->obj = I(0); inst_gen++;
     ObjDef *o = objects[self->obj];
     self->sprite = o->sprite; self->mask = o->mask; self->depth = o->depth; self->visible = o->visible; self->solid = o->solid;
     if (I(1)) event_perform(self, self, 0, 0);
     R(0);
 }
-F(instance_deactivate_all) { UNUSED; for (int k = 0; k < n_insts; k++) if (!(I(0) && insts[k] == self)) insts[k]->active = 0; R(0); }
-F(instance_activate_all) { UNUSED; for (int k = 0; k < n_insts; k++) insts[k]->active = 1; R(0); }
-F(instance_activate_object) { UNUSED; int t = I(0); for (int k = 0; k < n_insts; k++) if (inst_is(insts[k], t)) insts[k]->active = 1; R(0); }
+F(instance_deactivate_all) { UNUSED; for (int k = 0; k < n_insts; k++) if (!(I(0) && insts[k] == self)) insts[k]->active = 0; inst_gen++; R(0); }
+F(instance_activate_all) { UNUSED; for (int k = 0; k < n_insts; k++) insts[k]->active = 1; inst_gen++; R(0); }
+F(instance_activate_object) { UNUSED; int t = I(0); for (int k = 0; k < n_insts; k++) if (inst_is(insts[k], t)) insts[k]->active = 1; inst_gen++; R(0); }
 
 static int relative;
 F(action_set_relative) { UNUSED; relative = I(0); R(0); }
@@ -296,13 +311,20 @@ F(distance_to_object) {
     R(best == 1e9 ? 1000000 : best);
 }
 
+/* the instances a query for target t has to look at: an object's cached list (world.c), else all */
+static Inst **cands(int t, int *n) {
+    if (t >= 0 && t < 100000) return obj_insts(t, n);
+    *n = n_insts; return insts;
+}
+
 /* collisions: (…, obj, prec, notme) */
 F(collision_rectangle) {
     UNUSED;
     int t = I(4), notme = I(6);
-    for (int k = 0; k < n_insts; k++) {
-        Inst *i = insts[k];
-        if (!i->active || (notme && i == self) || !inst_is(i, t)) continue;
+    int nc; Inst **cl = cands(t, &nc);
+    for (int k = 0; k < nc; k++) {
+        Inst *i = cl[k];
+        if (!i->active || (notme && i == self) || (cl == insts ? !inst_is(i, t) : i->dead)) continue;
         if (inst_rect(i, N(0), N(1), N(2), N(3))) R(i->id);
     }
     R(-4);
@@ -310,9 +332,10 @@ F(collision_rectangle) {
 F(collision_point) {
     UNUSED;
     int t = I(2), notme = I(4);
-    for (int k = 0; k < n_insts; k++) {
-        Inst *i = insts[k];
-        if (!i->active || (notme && i == self) || !inst_is(i, t)) continue;
+    int nc; Inst **cl = cands(t, &nc);
+    for (int k = 0; k < nc; k++) {
+        Inst *i = cl[k];
+        if (!i->active || (notme && i == self) || (cl == insts ? !inst_is(i, t) : i->dead)) continue;
         if (inst_point(i, N(0), N(1))) R(i->id);
     }
     R(-4);
@@ -323,9 +346,10 @@ F(collision_line) {
     double x1 = N(0), y1 = N(1), x2 = N(2), y2 = N(3);
     int steps = (int)ceil(fmax(fabs(x2 - x1), fabs(y2 - y1)));
     if (steps < 1) steps = 1;
-    for (int k = 0; k < n_insts; k++) {
-        Inst *i = insts[k];
-        if (!i->active || (notme && i == self) || !inst_is(i, t)) continue;
+    int nc; Inst **cl = cands(t, &nc);
+    for (int k = 0; k < nc; k++) {
+        Inst *i = cl[k];
+        if (!i->active || (notme && i == self) || (cl == insts ? !inst_is(i, t) : i->dead)) continue;
         for (int s = 0; s <= steps; s++)
             if (inst_point(i, x1 + (x2 - x1) * s / steps, y1 + (y2 - y1) * s / steps)) R(i->id);
     }
@@ -335,9 +359,10 @@ F(collision_circle) {
     UNUSED;
     int t = I(3), notme = I(5);
     double cx = N(0), cy = N(1), r = N(2);
-    for (int k = 0; k < n_insts; k++) {
-        Inst *i = insts[k];
-        if (!i->active || (notme && i == self) || !inst_is(i, t)) continue;
+    int nc; Inst **cl = cands(t, &nc);
+    for (int k = 0; k < nc; k++) {
+        Inst *i = cl[k];
+        if (!i->active || (notme && i == self) || (cl == insts ? !inst_is(i, t) : i->dead)) continue;
         double l, tt, rr, b;
         inst_bbox(i, i->x, i->y, &l, &tt, &rr, &b);
         double nx = fmax(l, fmin(cx, rr)), ny = fmax(tt, fmin(cy, b));

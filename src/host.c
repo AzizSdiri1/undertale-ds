@@ -78,10 +78,10 @@ uint32_t plat_buttons(void) {
             if (sscanf(line + 5, "%63s %lf", nm, &v) == 2)
                 for (int k = 0; k < n_names; k++) if (!strcmp(names[k], nm)) { vunref(globals[k]); globals[k] = vreal(v); }
         }
-        else if (!strncmp(line, "create ", 7)) {  /* "create OBJECT": instance_create(0, 0, OBJECT), by name or index */
-            char nm[64]; sscanf(line + 7, "%63s", nm);
+        else if (!strncmp(line, "create ", 7)) {  /* "create OBJECT [X Y]": instance_create(X, Y, OBJECT), by name or index */
+            char nm[64]; double x = 0, y = 0; sscanf(line + 7, "%63s %lf %lf", nm, &x, &y);
             int o = (nm[0] >= '0' && nm[0] <= '9') ? atoi(nm) : asset_find(nm);
-            Inst *it = o >= 0 ? inst_create(0, 0, o, 0, 1) : 0;
+            Inst *it = o >= 0 ? inst_create(x, y, o, 0, 1) : 0;
             dbg("create %s -> %d", nm, it ? it->id : -1);
         }
         else if (!strncmp(line, "glob ", 5)) {
@@ -89,6 +89,21 @@ uint32_t plat_buttons(void) {
             for (int k = 0; k < n_names; k++) if (!strcmp(names[k], nm)) {
                 Value v = globals[k];
                 if (v.t == VT_REAL) dbg("glob %s = %g", nm, v.r); else dbg("glob %s type %d", nm, v.t);
+            }
+        }
+        else if (!strncmp(line, "goto ", 5)) {    /* "goto ROOM": room_goto(ROOM), by name or index */
+            char nm[64]; sscanf(line + 5, "%63s", nm);
+            int r = (nm[0] >= '0' && nm[0] <= '9') ? atoi(nm) : asset_find(nm);
+            if (r >= 0 && r < n_rooms) room_goto(r);
+            dbg("goto %s -> %d", nm, r);
+        }
+        else if (!strncmp(line, "pos ", 4)) {     /* "pos OBJECT X Y": move the first instance of OBJECT */
+            char nm[64]; double x, y;
+            if (sscanf(line + 4, "%63s %lf %lf", nm, &x, &y) == 3) {
+                int o = asset_find(nm);
+                for (int k = 0; k < n_insts; k++) if (!insts[k]->dead && insts[k]->obj == o) {
+                    insts[k]->x = insts[k]->xprev = x; insts[k]->y = insts[k]->yprev = y; break;
+                }
             }
         }
         else if (!strncmp(line, "dump", 4)) dump_insts();

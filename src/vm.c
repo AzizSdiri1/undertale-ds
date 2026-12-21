@@ -109,10 +109,8 @@ HOT static Inst *resolve_one(int target, Frame *f) {
     if (target == -3) return n_insts ? insts[0] : 0;
     if (target >= 0) {
         if (target >= 100000) { Inst *i = inst_find(target); return i; }
-        for (int k = 0; k < n_insts; k++) {
-            Inst *i = insts[k];
-            if (!i->dead && i->active && obj_is(i->obj, target)) return i;
-        }
+        int c; Inst **l = obj_insts(target, &c);
+        for (int k = 0; k < c; k++) if (l[k]->active) return l[k];
     }
     return 0;
 }
@@ -306,7 +304,8 @@ static Inst **target_list(Value t, Frame *f, int *n) {
     else if (target == -3) { for (int k = 0; k < n_insts; k++) if (!insts[k]->dead && insts[k]->active) l[c++] = insts[k]; }
     else if (target >= 100000) { Inst *i = inst_find(target); if (i && !i->dead) l[c++] = i; }
     else if (target >= 0) {
-        for (int k = 0; k < n_insts; k++) if (!insts[k]->dead && insts[k]->active && obj_is(insts[k]->obj, target)) l[c++] = insts[k];
+        int m; Inst **o = obj_insts(target, &m);
+        for (int k = 0; k < m; k++) if (o[k]->active) l[c++] = o[k];
     }
     *n = c;
     return l;

@@ -44,6 +44,25 @@ Arr *arr_new(void);
 Value *arr_at(Arr *a, int row, int col, int create);
 Arr *arr_clone(Arr *a);
 void arr_unref(Arr *a);
+/* Tests on doubles with integer operations on their bits: on the DS every double operation (even
+   a compare) is a software routine, and the hot drawing paths mostly see whole numbers. */
+static inline uint64_t dbits(double d) { union { double d; uint64_t u; } c; c.d = d; return c.u; }
+static inline int dis_zero(double d) { return (dbits(d) << 1) == 0; }
+static inline int dis_one(double d) { return dbits(d) == 0x3FF0000000000000ull; }
+/* d as an int when it is a whole number below 2^30 in size; 0 otherwise */
+static inline int dint(double d, int *out) {
+    uint64_t u = dbits(d);
+    if ((u << 1) == 0) { *out = 0; return 1; }
+    int e = (int)((u >> 52) & 0x7FF) - 1023;
+    if (e < 0 || e > 29) return 0;
+    uint64_t m = (u & 0xFFFFFFFFFFFFFull) | (1ull << 52);
+    if (m & ((1ull << (52 - e)) - 1)) return 0;
+    int v = (int)(m >> (52 - e));
+    *out = u >> 63 ? -v : v;
+    return 1;
+}
+double floor(double);
+static inline int dfloor_i(double d) { int v; return dint(d, &v) ? v : (int)floor(d); }
 /* reference counting: plain numbers (the common case) cost nothing */
 static inline void vref(Value v) { if (v.t == VT_STR) v.s->rc++; else if (v.t == VT_ARR) v.a->rc++; }
 static inline void vunref(Value v) {
@@ -66,8 +85,10 @@ Value map_get(int m, Value k);           /* borrowed */
 void map_delete(int m, Value k);
 int map_exists(int m);
 int map_create_textmap(void);
-void gpu_init(void); void gpu_submit(int xoff, int yoff, int which); void gpu_window(int *cx, int *cy);
-void gpu_submit_w(int xoff, int yoff, int which, int width);   /* width render-space pixels across the screen */
+void gpu_init(void); void gpu_window(int *cx, int *cy);
+void gpu_publish(void);                 /* the frame is done: show it (see gpu.c) */
+void gpu_submit_shown(int scr);         /* vblank interrupt: send the shown frame for one screen */
+void gpu_window_dialog(int *cx, int *cy);
 int gpu_has_bottom(void);
 struct Inst;
 int dcache_replay(struct Inst *i, uint32_t sig); void dcache_store(struct Inst *i, uint32_t sig, int mark, uint32_t cost);
@@ -157,6 +178,8 @@ Inst *inst_create(double x, double y, int obj, int id, int run_create);
 void inst_destroy(Inst *i, int run_event);
 int obj_is(int obj, int parent);          /* obj == parent or descends from it */
 int inst_is(Inst *i, int target);         /* target: object index or instance id */
+extern uint32_t inst_gen;                 /* changes whenever instances come, go or change object */
+Inst **obj_insts(int obj, int *count);    /* live instances of an object (see world.c) */
 void inst_set_speed(Inst *i);             /* from hspeed/vspeed -> speed/direction */
 void inst_set_hv(Inst *i);                /* from speed/direction -> hspeed/vspeed */
 void inst_bbox(Inst *i, double x, double y, double *l, double *t, double *r, double *b);
@@ -225,15 +248,11 @@ typedef struct {
     int skip;  /* frame skip: run draw events (game logic) but do not rasterize */
 } DrawState;
 extern DrawState D;
-/* screen layout: 0 = overworld (game on top screen, scaled 320x240 -> 256x192)
+/* screen layout: 0 = overworld (DS: the view down both screens at 1:1, the text box at the bottom)
                   1 = battle    (640x480 view split across both screens at the battle box) */
 extern int layout, split_px, render_h;
 void compose_screens(uint16_t *top, uint16_t *bot);  /* 256x192 each */
 int touch_to_world(int tx, int ty, double *wx, double *wy);
-/* DS battles: the bottom screen shows render-space columns [BATTLE_BOX_X, +BATTLE_BOX_W), the box and
-   the FIGHT/ACT/ITEM/MERCY row (x 32..608 of the 640-wide view), squeezed into 256 pixels */
-#define BATTLE_BOX_X 16
-#define BATTLE_BOX_W 288
 void draw_clear(int color);
 void draw_image(const TPage *t, double x, double y, double xs, double ys, double rot, int color, double alpha,
                 int left, int top, int w, int h);  /* sprite-local origin already subtracted by caller */

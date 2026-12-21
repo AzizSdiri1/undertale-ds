@@ -382,7 +382,8 @@ void compose_screens(uint16_t *top, uint16_t *bot) {
 int touch_to_world(int tx, int ty, double *wx, double *wy) {
     if (layout != 1) return 0;
 #ifdef NDS
-    *wx = (BATTLE_BOX_X + tx * BATTLE_BOX_W / 256.0) / D.scale + D.ox;   /* see gpu_submit_w in nds.c */
+    extern int gpu_box_x;   /* the battle box's 1:1 window on the bottom screen (gpu.c) */
+    *wx = (gpu_box_x + tx) / D.scale + D.ox;
 #else
     *wx = tx / D.scale + D.ox;
 #endif

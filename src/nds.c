@@ -16,7 +16,35 @@ static uint32_t sfx_bytes;   /* sound effects held in RAM (see audio below) */
 void *__real_malloc(size_t n);   /* malloc without the low-memory retry (see __wrap_malloc) */
 static int bgsub3;
 static volatile uint32_t vblanks;
-static void on_vblank(void) { vblanks++; }
+static void sub_show(int bg, int spr);
+/* Both screens show the 3D picture: the 3D engine draws one screen per frame and display capture
+   keeps the other's last picture, so each screen is redrawn 30 times a second.  At each vblank the
+   picture the 3D engine is about to draw (sent at the previous vblank) goes to its LCD and is
+   captured, and the list for the other screen is sent (gpu_submit_shown) from the last frame the
+   game published.  The top screen is drawn live, the bottom one is shown from the capture while
+   the top is drawn and the other way round. */
+static volatile int show_on, phase;   /* phase: the screen whose list was sent last (1 bottom, 2 top) */
+static void on_vblank(void) {
+    vblanks++;
+    if (!show_on) return;
+    while (REG_DISPCAPCNT & DCAP_ENABLE);
+    if (phase == 1) {          /* the bottom picture is drawn now: on the bottom LCD, captured into C;
+                                  the top LCD shows the top picture captured into D (sub sprites) */
+        lcdMainOnBottom();
+        vramSetBankC(VRAM_C_LCD);
+        vramSetBankD(VRAM_D_SUB_SPRITE);
+        sub_show(0, 1);
+        REG_DISPCAPCNT = DCAP_BANK(DCAP_BANK_VRAM_C) | DCAP_ENABLE | DCAP_SIZE(DCAP_SIZE_256x192);
+    } else if (phase == 2) {   /* the top picture is drawn now, captured into D; the bottom LCD shows C */
+        lcdMainOnTop();
+        vramSetBankD(VRAM_D_LCD);
+        vramSetBankC(VRAM_C_SUB_BG);
+        sub_show(1, 0);
+        REG_DISPCAPCNT = DCAP_BANK(DCAP_BANK_VRAM_D) | DCAP_ENABLE | DCAP_SIZE(DCAP_SIZE_256x192);
+    }
+    phase = phase == 1 ? 2 : 1;
+    gpu_submit_shown(phase == 1 ? 1 : 0);
+}
 
 /* debug lines are kept in a ring and only shown on the sub screen after a fatal error */
 static char dlog[12][64]; static int dlog_n;
@@ -35,6 +63,7 @@ void dbg(const char *fmt, ...) {
 #endif
 }
 void plat_fatal(const char *msg) {
+    show_on = 0;
     if (!console_on) {
         consoleDemoInit(); console_on = 1;
         /* largest free block, to diagnose memory problems */
@@ -48,40 +77,7 @@ void plat_fatal(const char *msg) {
 
 uint32_t plat_ticks(void) { return cpuGetTiming(); }
 
-/* on-screen profiler: hold SELECT (always on in the emulator build).  Shows, per game frame in
-   tenths of a millisecond: L logic, D draw, C compose, A audio, I file reads, and fps. */
-static const uint8_t font35[18][5] = {
-    {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},
-    {7,5,7,5,7},{7,5,7,1,7},{7,5,7,5,5},{4,4,4,4,7},{6,5,5,5,6},{7,4,6,4,4},{7,2,2,2,7},{0,0,0,0,0},{5,7,7,7,5},{7,4,5,5,7}};
-static void ov_char(uint16_t *s, int x, int y, int c) {
-    for (int r = 0; r < 5; r++) for (int b = 0; b < 3; b++) {
-        uint16_t px = (font35[c][r] >> (2 - b)) & 1 ? 0xFFFF : 0x8000;
-        for (int k = 0; k < 4; k++) s[(y + r * 2 + k / 2) * 256 + x + b * 2 + (k & 1)] = px;
-    }
-}
-static void ov_num(uint16_t *s, int x, int y, int letter, uint32_t v) {
-    ov_char(s, x, y, letter); x += 8;
-    char b[8]; int n = 0;
-    if (v > 9999) v = 9999;
-    do { b[n++] = v % 10; v /= 10; } while (v);
-    while (n) { ov_char(s, x, y, b[--n]); x += 8; }
-}
-static int show_prof;
-static uint32_t pf_last[PF_N + 2];
-static void overlay(uint16_t *s) {
-    /* 1 tick = 1/33513.982 ms; show 0.1 ms units */
-    int x = 2;
-    static const int let[PF_N] = { 11, 12, 13, 10, 14, 16, 17 };  /* L D C A I N G */
-    for (int i = 0; i < 5; i++) { ov_num(s, x, 2, let[i], pf_last[i] * 10 / 33514); x += 48; }
-    ov_num(s, 2, 14, 15, pf_last[PF_N]);  /* fps */
-    ov_num(s, 50, 14, 16, pf_last[PF_NATIVE] * 10 / 33514);
-    ov_num(s, 98, 14, 17, pf_last[PF_GPU] * 10 / 33514);
-    extern int gpu_uploads; int gpu_free_kb(void);
-    static int up_last;
-    ov_num(s, 2, 26, 14, up_last); up_last = gpu_uploads; gpu_uploads = 0;   /* I = uploads last frame */
-    ov_num(s, 50, 26, 13, gpu_free_kb());                                     /* F = free texture KB */
-    extern int dcache_hits; ov_num(s, 98, 26, 12, dcache_hits); dcache_hits = 0;   /* D = draw-cache hits */
-}
+static uint32_t pf_last[PF_N + 2];   /* last frame's profile (perf.txt in the test build) */
 uint32_t plat_ms(void) { return vblanks * 1000 / 60; }
 int plat_quit(void) { return 0; }
 
@@ -144,67 +140,16 @@ static void sub_show(int bg, int spr) {
 }
 
 void plat_present(void) {
-    static uint32_t last, fps_t, fps_n;
-    static int prev_layout = -1;
+    static uint32_t fps_t, fps_n, last;
     uint32_t t = plat_ticks();
     fps_n++;
     if (vblanks - fps_t >= 60) { pf_last[PF_N] = fps_n; fps_n = 0; fps_t = vblanks; }
-#ifdef EMU
-    show_prof = 1;
-#else
-    show_prof = (keysHeld() & KEY_SELECT) != 0;
-#endif
-    int cx, cy;
-    gpu_window(&cx, &cy);
-    int menu = layout == 0 && gpu_has_bottom();   /* overworld menu open: it goes to the bottom screen */
-    if (layout == 0 && !menu) {
-        /* 30 fps like the original: 2 vblanks per game frame */
-        while (vblanks - last < 2) swiWaitForVBlank();
-        last = vblanks;
-        while (REG_DISPCAPCNT & DCAP_ENABLE);
-        lcdMainOnTop();
-        vramSetBankD(VRAM_D_LCD);
-        vramSetBankC(VRAM_C_SUB_BG);
-        if (show_prof) {
-            uint16_t *s = bgGetGfxPtr(bgsub3);
-            if (prev_layout != 0 || !(vblanks & 63)) dmaFillWords(0, s, 256 * 192 * 2);
-            overlay(s);
-        }
-        sub_show(show_prof, 0);
-        gpu_submit(cx, cy, -1);
-    } else {
-        /* two pictures, one per screen: battle halves, or the overworld (top) + its menu (bottom) */
-        int bx = cx, by = split_px, tx = cx, ty = split_px - 192, wb = -1, wt = -1;
-        if (menu) { gpu_window_bottom(&bx, &by); ty = cy; wb = 1; wt = 0; }
-        /* Battle: the 3D engine draws one half per vblank and display capture keeps the other half.
-           Order matters so that a slow game frame can never show a stale half: we end every game
-           frame with the TOP half live on the top LCD and the captured BOTTOM half (bank C) on the
-           bottom LCD, which stays correct however long the next frame's logic takes.
-           step 1: render the bottom half on the bottom LCD and capture it into C;
-                   the top LCD (sub engine) shows the top half captured into D last frame */
-        /* battle: the whole box and button row on the bottom screen, slightly squeezed */
-        if (menu) gpu_submit(bx, by, wb); else gpu_submit_w(BATTLE_BOX_X, by, wb, BATTLE_BOX_W);
-        swiWaitForVBlank();
-        while (REG_DISPCAPCNT & DCAP_ENABLE);
-        lcdMainOnBottom();
-        vramSetBankC(VRAM_C_LCD);
-        vramSetBankD(VRAM_D_SUB_SPRITE);
-        sub_show(0, 1);
-        REG_DISPCAPCNT = DCAP_BANK(DCAP_BANK_VRAM_C) | DCAP_ENABLE | DCAP_SIZE(DCAP_SIZE_256x192);
-        /* step 2: render the top half on the top LCD (it stays live while the game runs) and
-           capture it into D for the next frame; the bottom LCD shows the bottom half from C */
-        gpu_submit(tx, ty, wt);
-        swiWaitForVBlank();
-        while (REG_DISPCAPCNT & DCAP_ENABLE);
-        lcdMainOnTop();
-        vramSetBankD(VRAM_D_LCD);
-        vramSetBankC(VRAM_C_SUB_BG);
-        sub_show(1, 0);
-        REG_DISPCAPCNT = DCAP_BANK(DCAP_BANK_VRAM_D) | DCAP_ENABLE | DCAP_SIZE(DCAP_SIZE_256x192);
-        last = vblanks;
-    }
-    prev_layout = layout;
-    gpu_end_frame();
+    /* hand the finished frame to the vblank interrupt (on_vblank), which keeps both screens going,
+       then keep to 30 frames a second like the original */
+    gpu_publish();
+    show_on = 1;
+    while (vblanks - last < 2) swiWaitForVBlank();
+    last = vblanks;
     prof[PF_COMPOSE] += plat_ticks() - t;
     for (int i = 0; i < PF_N; i++) { pf_last[i] = prof[i]; prof[i] = 0; }
 #ifdef AUTOPLAY
@@ -228,6 +173,7 @@ void plat_present(void) {
                         (unsigned long)(sum[PF_COMPOSE] * 10 / 33514 / n), (unsigned long)(sum[PF_AUDIO] * 10 / 33514 / n),
                         (unsigned long)(sum[PF_IO] * 10 / 33514 / n), (unsigned long)(sum[PF_NATIVE] * 10 / 33514 / n),
                         (unsigned long)(worst * 10 / 33514), lo / 1024, (unsigned long)pf_last[PF_N]);
+                extern int gpu_peak; fprintf(f, "  most polygons in a frame: %d\n", gpu_peak);
                 fclose(f);
             }
             for (int i = 0; i < PF_N; i++) sum[i] = 0;
